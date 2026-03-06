@@ -1,0 +1,360 @@
+const express = require('express');
+const http = require('http');
+const socketIo = require('socket.io');
+const path = require('path');
+const cors = require('cors');
+
+const app = express();
+const server = http.createServer(app);
+const io = socketIo(server, {
+  cors: {
+    origin: "*",
+    methods: ["GET", "POST"]
+  }
+});
+
+// 中间件
+app.use(cors());
+app.use(express.static(path.join(__dirname, '.')));
+app.use('/assets', express.static(path.join(__dirname, 'assets')));
+
+// 游戏状态
+const gameState = {
+  rooms: {},
+  players: {},
+  games: {}
+};
+
+// Socket.io连接
+io.on('connection', (socket) => {
+  console.log('新玩家连接:', socket.id);
+
+  socket.on('joinGame', (playerData) => {
+    const { playerName, leaderId } = playerData;
+    
+    // 创建或加入房间
+    let roomId = socket.roomId;
+    if (!roomId) {
+      roomId = `room_${Object.keys(gameState.rooms).length + 1}`;
+      socket.join(roomId);
+      socket.roomId = roomId;
+      
+      gameState.rooms[roomId] = {
+        id: roomId,
+        players: [],
+        gameId: null,
+        status: 'waiting'
+      };
+    }
+    
+    // 添加玩家
+    const player = {
+      id: socket.id,
+      name: playerName || `玩家${Math.floor(Math.random() * 1000)}`,
+      leaderId: leaderId || 1,
+      socket: socket,
+      roomId: roomId,
+      ready: false
+    };
+    
+    gameState.players[socket.id] = player;
+    gameState.rooms[roomId].players.push(player);
+    
+    // 通知房间内所有玩家
+    io.to(roomId).emit('playerJoined', {
+      playerId: socket.id,
+      playerName: player.name,
+      leaderId: player.leaderId,
+      roomPlayers: gameState.rooms[roomId].players.map(p => ({
+        id: p.id,
+        name: p.name,
+        leaderId: p.leaderId,
+        ready: p.ready
+      }))
+    });
+    
+    // 如果房间满4人，开始游戏
+    if (gameState.rooms[roomId].players.length === 4) {
+      startGame(roomId);
+    }
+  });
+  
+  socket.on('playerReady', () => {
+    const player = gameState.players[socket.id];
+    if (player) {
+      player.ready = true;
+      io.to(player.roomId).emit('playerReadyUpdate', {
+        playerId: socket.id,
+        ready: true
+      });
+      
+      // 检查是否所有玩家都准备
+      const room = gameState.rooms[player.roomId];
+      const allReady = room.players.every(p => p.ready);
+      if (allReady && room.players.length === 4) {
+        startGame(player.roomId);
+      }
+    }
+  });
+  
+  socket.on('gameAction', (action) => {
+    const player = gameState.players[socket.id];
+    if (player && player.gameId) {
+      const game = gameState.games[player.gameId];
+      if (game) {
+        // 处理游戏动作
+        handleGameAction(game, player, action);
+      }
+    }
+  });
+  
+  socket.on('disconnect', () => {
+    console.log('玩家断开连接:', socket.id);
+    const player = gameState.players[socket.id];
+    if (player) {
+      const room = gameState.rooms[player.roomId];
+      if (room) {
+        // 从房间移除玩家
+        room.players = room.players.filter(p => p.id !== socket.id);
+        io.to(player.roomId).emit('playerLeft', {
+          playerId: socket.id,
+          roomPlayers: room.players.map(p => ({
+            id: p.id,
+            name: p.name
+          }))
+        });
+        
+        // 如果房间为空，删除房间
+        if (room.players.length === 0) {
+          delete gameState.rooms[player.roomId];
+        }
+      }
+      delete gameState.players[socket.id];
+    }
+  });
+});
+
+// 开始游戏
+function startGame(roomId) {
+  const room = gameState.rooms[roomId];
+  if (!room || room.players.length !== 4) return;
+  
+  const gameId = `game_${Date.now()}`;
+  room.gameId = gameId;
+  room.status = 'playing';
+  
+  // 初始化游戏
+  const game = initializeGame(gameId, room.players);
+  gameState.games[gameId] = game;
+  
+  // 通知所有玩家游戏开始
+  io.to(roomId).emit('gameStarted', {
+    gameId: gameId,
+    players: room.players.map(p => ({
+      id: p.id,
+      name: p.name,
+      leaderId: p.leaderId,
+      team: p.team
+    })),
+    gameState: game
+  });
+  
+  // 开始第一个回合
+  startTurn(game);
+}
+
+// 初始化游戏
+function initializeGame(gameId, players) {
+  // 分配队伍：A组和B组
+  const shuffledPlayers = [...players].sort(() => Math.random() - 0.5);
+  shuffledPlayers.forEach((player, index) => {
+    player.team = index < 2 ? 'A' : 'B';
+    player.gameId = gameId;
+  });
+  
+  // 创建游戏状态
+  return {
+    id: gameId,
+    players: shuffledPlayers.reduce((acc, player) => {
+      acc[player.id] = createPlayerState(player);
+      return acc;
+    }, {}),
+    map: generateMap(),
+    currentTurn: 0,
+    currentPlayerIndex: 0,
+    season: 'winter',
+    turnTimer: null,
+    maxTurns: 52
+  };
+}
+
+// 创建玩家状态
+function createPlayerState(player) {
+  return {
+    id: player.id,
+    name: player.name,
+    leaderId: player.leaderId,
+    team: player.team,
+    strategyPoints: 0,
+    gold: 100,
+    cities: [],
+    units: [],
+    cards: {
+      policy: [],
+      action: []
+    },
+    territory: new Set()
+  };
+}
+
+// 生成地图
+function generateMap() {
+  const mapSize = 20; // 20x20六边形网格
+  const map = [];
+  
+  for (let q = -mapSize; q <= mapSize; q++) {
+    for (let r = -mapSize; r <= mapSize; r++) {
+      const s = -q - r;
+      if (Math.abs(s) <= mapSize) {
+        map.push({
+          q, r, s,
+          type: getRandomTerrain(),
+          owner: null,
+          city: null,
+          unit: null,
+          building: null
+        });
+      }
+    }
+  }
+  
+  return map;
+}
+
+// 获取随机地形
+function getRandomTerrain() {
+  const terrains = ['grass', 'forest', 'hill', 'mountain', 'river'];
+  return terrains[Math.floor(Math.random() * terrains.length)];
+}
+
+// 开始回合
+function startTurn(game) {
+  const currentPlayerId = game.players[game.currentPlayerIndex].id;
+  
+  // 设置回合计时器（30秒）
+  game.turnTimer = setTimeout(() => {
+    endTurn(game);
+  }, 30000);
+  
+  // 通知当前玩家回合开始
+  io.to(game.id).emit('turnStarted', {
+    playerId: currentPlayerId,
+    turnNumber: game.currentTurn,
+    season: game.season,
+    timeLeft: 30
+  });
+}
+
+// 结束回合
+function endTurn(game) {
+  clearTimeout(game.turnTimer);
+  
+  // 移动到下一个玩家
+  game.currentPlayerIndex = (game.currentPlayerIndex + 1) % 4;
+  
+  // 如果一轮结束，增加回合数
+  if (game.currentPlayerIndex === 0) {
+    game.currentTurn++;
+    
+    // 更新季节（每13回合换季）
+    const seasons = ['winter', 'spring', 'summer', 'autumn'];
+    const seasonIndex = Math.floor(game.currentTurn / 13) % 4;
+    game.season = seasons[seasonIndex];
+    
+    // 检查游戏结束
+    if (game.currentTurn >= game.maxTurns) {
+      endGame(game);
+      return;
+    }
+  }
+  
+  // 开始下一个回合
+  startTurn(game);
+}
+
+// 处理游戏动作
+function handleGameAction(game, player, action) {
+  const playerState = game.players[player.id];
+  
+  switch (action.type) {
+    case 'moveUnit':
+      // 移动单位逻辑
+      break;
+    case 'buildCity':
+      // 建造城市逻辑
+      break;
+    case 'constructBuilding':
+      // 建造建筑逻辑
+      break;
+    case 'produceUnit':
+      // 生产单位逻辑
+      break;
+    case 'useCard':
+      // 使用卡牌逻辑
+      break;
+  }
+  
+  // 广播游戏状态更新
+  io.to(game.id).emit('gameStateUpdate', {
+    gameState: game
+  });
+}
+
+// 结束游戏
+function endGame(game) {
+  // 计算胜负
+  const scores = calculateScores(game);
+  
+  // 广播游戏结果
+  io.to(game.id).emit('gameEnded', {
+    scores: scores,
+    winner: scores.winner
+  });
+  
+  // 清理游戏状态
+  delete gameState.games[game.id];
+}
+
+// 计算分数
+function calculateScores(game) {
+  const teamScores = {
+    A: { territory: 0, cities: 0, units: 0 },
+    B: { territory: 0, cities: 0, units: 0 }
+  };
+  
+  // 计算领土
+  Object.values(game.players).forEach(player => {
+    teamScores[player.team].territory += player.territory.size;
+    teamScores[player.team].cities += player.cities.length;
+    teamScores[player.team].units += player.units.length;
+  });
+  
+  // 计算总分
+  const totalScores = {
+    A: teamScores.A.territory * 2 + teamScores.A.cities * 10 + teamScores.A.units * 1,
+    B: teamScores.B.territory * 2 + teamScores.B.cities * 10 + teamScores.B.units * 1
+  };
+  
+  return {
+    teamScores,
+    totalScores,
+    winner: totalScores.A > totalScores.B ? 'A' : 'B'
+  };
+}
+
+// 启动服务器
+const PORT = process.env.PORT || 3000;
+server.listen(PORT, () => {
+  console.log(`服务器运行在 http://localhost:${PORT}`);
+  console.log(`游戏访问地址: http://localhost:${PORT}/index.html`);
+});
